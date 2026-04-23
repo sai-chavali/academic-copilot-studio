@@ -2,6 +2,8 @@ import json
 import logging
 from pathlib import Path
 
+from langsmith import traceable
+
 from backend.config import settings
 from backend.models import AcademicAsset
 from backend.pipelines.ingest import PARSER_VERSION, chunk_text, extract_document_text, infer_asset_type
@@ -16,6 +18,7 @@ class CorpusStore:
         self.store_path = Path(settings.academic_output_dir) / "corpus-store.json"
         self.store_path.parent.mkdir(parents=True, exist_ok=True)
 
+    @traceable(name="corpus.load_assets", run_type="tool")
     def load_assets(self) -> list[AcademicAsset]:
         if not self.store_path.exists():
             logger.info("Corpus store missing, returning empty asset list")
@@ -32,6 +35,7 @@ class CorpusStore:
             encoding="utf-8",
         )
 
+    @traceable(name="corpus.sync", run_type="chain")
     def sync(self) -> list[AcademicAsset]:
         existing = {asset.path: asset for asset in self.load_assets()}
         fresh_assets: list[AcademicAsset] = []

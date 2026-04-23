@@ -1,6 +1,7 @@
 import logging
 from pathlib import Path
 
+from langsmith import traceable
 from llama_index.core import Document, Settings, StorageContext, VectorStoreIndex, load_index_from_storage
 
 from backend.config import settings
@@ -31,6 +32,7 @@ class RagIndexService:
             api_version="2024-02-01",
         )
 
+    @traceable(name="rag.rebuild_index", run_type="chain")
     def rebuild(self, assets: list[AcademicAsset]) -> dict[str, int]:
         documents: list[Document] = []
         chunk_count = 0
@@ -75,6 +77,7 @@ class RagIndexService:
         logger.info("Persisted LlamaIndex vector store chunks=%s", chunk_count)
         return {"asset_count": len(assets), "chunk_count": chunk_count}
 
+    @traceable(name="rag.retrieve", run_type="retriever")
     def retrieve(self, query: str, top_k: int = 6) -> tuple[list[str], list[str]]:
         if not any(self.persist_dir.iterdir()):
             logger.info("Vector store not ready yet; no persisted index found")

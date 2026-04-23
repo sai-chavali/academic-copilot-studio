@@ -3,6 +3,8 @@ from tempfile import NamedTemporaryFile
 from typing import Any
 from uuid import uuid4
 
+from langsmith import traceable
+from langsmith.wrappers import wrap_openai
 from openai import AzureOpenAI
 
 from backend.config import settings
@@ -11,18 +13,23 @@ from backend.pipelines.ingest import detect_language
 
 class SpeechService:
     def __init__(self) -> None:
-        self.transcribe_client = AzureOpenAI(
-            api_key=settings.azure_transcribe_api_key,
-            api_version="2025-03-01-preview",
-            azure_endpoint=settings.azure_transcribe_endpoint,
+        self.transcribe_client = wrap_openai(
+            AzureOpenAI(
+                api_key=settings.azure_transcribe_api_key,
+                api_version="2025-03-01-preview",
+                azure_endpoint=settings.azure_transcribe_endpoint,
+            )
         )
 
-        self.tts_client = AzureOpenAI(
-            api_key=settings.azure_tts_api_key,
-            api_version="2025-03-01-preview",
-            azure_endpoint=settings.azure_tts_endpoint,
+        self.tts_client = wrap_openai(
+            AzureOpenAI(
+                api_key=settings.azure_tts_api_key,
+                api_version="2025-03-01-preview",
+                azure_endpoint=settings.azure_tts_endpoint,
+            )
         )
 
+    @traceable(name="speech.transcribe", run_type="llm")
     def transcribe(self, audio_path: str) -> str:
         with Path(audio_path).open("rb") as audio_file:
             result = self.transcribe_client.audio.transcriptions.create(
@@ -33,6 +40,7 @@ class SpeechService:
 
         return result.text
 
+    @traceable(name="speech.transcribe_with_metadata", run_type="chain")
     def transcribe_with_metadata(self, audio_path: str) -> dict[str, Any]:
         with Path(audio_path).open("rb") as audio_file:
             result = self.transcribe_client.audio.transcriptions.create(
@@ -49,6 +57,7 @@ class SpeechService:
             "duration": getattr(result, "duration", None),
         }
 
+    @traceable(name="speech.transcribe_bytes", run_type="chain")
     def transcribe_bytes(self, audio_bytes: bytes, suffix: str = ".webm") -> str:
         with NamedTemporaryFile(delete=False, suffix=suffix) as temp_audio:
             temp_audio.write(audio_bytes)
@@ -59,6 +68,7 @@ class SpeechService:
         finally:
             temp_path.unlink(missing_ok=True)
 
+    @traceable(name="speech.transcribe_bytes_with_metadata", run_type="chain")
     def transcribe_bytes_with_metadata(self, audio_bytes: bytes, suffix: str = ".webm") -> dict[str, Any]:
         with NamedTemporaryFile(delete=False, suffix=suffix) as temp_audio:
             temp_audio.write(audio_bytes)
@@ -69,6 +79,7 @@ class SpeechService:
         finally:
             temp_path.unlink(missing_ok=True)
 
+    @traceable(name="speech.synthesize", run_type="llm")
     def synthesize(self, text: str) -> str:
         output_dir = Path(settings.academic_output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)

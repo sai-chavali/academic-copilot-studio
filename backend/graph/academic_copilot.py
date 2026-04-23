@@ -2,12 +2,13 @@ import logging
 import operator
 from typing import TypedDict
 
+from backend.config import settings
+from langsmith import traceable
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_openai import AzureChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from typing_extensions import Annotated
 
-from backend.config import settings
 from backend.models import AcademicAnswer, AcademicAsset, AcademicQuestion, EvidenceBundle
 from backend.pipelines.ingest import detect_language
 from backend.services.corpus_store import CorpusStore
@@ -20,6 +21,7 @@ logger = logging.getLogger("academic_copilot.graph")
 
 
 class AcademicGraphState(TypedDict, total=False):
+    request_id: str
     question: AcademicQuestion
     normalized_question: str
     assets: list[AcademicAsset]
@@ -44,6 +46,7 @@ def _get_model() -> AzureChatOpenAI:
     )
 
 
+@traceable(name="normalize_question", run_type="chain")
 def normalize_question(state: AcademicGraphState) -> AcademicGraphState:
     question = state["question"]
     normalized = (
@@ -60,12 +63,14 @@ def normalize_question(state: AcademicGraphState) -> AcademicGraphState:
     return {"normalized_question": normalized, "trace": [f"normalized:{question.modality}"]}
 
 
+@traceable(name="collect_assets", run_type="chain")
 def collect_assets(_: AcademicGraphState) -> AcademicGraphState:
     assets = corpus_store.load_assets()
     logger.info("Collected assets from persisted corpus store count=%s", len(assets))
     return {"assets": assets, "trace": [f"assets:{len(assets)}"]}
 
 
+@traceable(name="assemble_evidence", run_type="retriever")
 def assemble_evidence(state: AcademicGraphState) -> AcademicGraphState:
     normalized_question = state.get("normalized_question", "")
     highlights, citations = rag_index_service.retrieve(normalized_question)
@@ -88,10 +93,27 @@ def assemble_evidence(state: AcademicGraphState) -> AcademicGraphState:
     return {"evidence": evidence, "trace": ["evidence:assembled"]}
 
 
+@traceable(name="reason_and_draft", run_type="chain")
 def reason_and_draft(state: AcademicGraphState) -> AcademicGraphState:
     question = state["question"]
     evidence = state["evidence"]
     is_voice_query = question.modality == "audio"
+    is_student = question.user_role == "student"
+    role_guidance = {
+        "student": (
+            "Answer like a helpful teacher explaining only what is supported by the uploaded materials. "
+            "Do not mention citations, source paths, or research apparatus unless explicitly asked. "
+            "Prefer phrases like 'According to this document' or 'Based on the uploaded material'."
+        ),
+        "faculty": (
+            "Answer like a faculty copilot. Keep the explanation practical for teaching, course planning, "
+            "evaluation, and instructional decisions while staying grounded in the uploaded materials."
+        ),
+        "researcher": (
+            "Answer like a research copilot. Highlight evidence, comparisons, uncertainty, and citation-aware "
+            "reasoning grounded in the uploaded materials."
+        ),
+    }[question.user_role]
     logger.info(
         "Drafting answer modality=%s language=%s citation_count=%s",
         question.modality,
@@ -122,7 +144,8 @@ def reason_and_draft(state: AcademicGraphState) -> AcademicGraphState:
                     "If the user came through speech, answer in a concise, natural, spoken style. "
                     "Keep it clear, direct, and easier to listen to than to read. "
                     "For voice answers, avoid long lists, avoid excessive detail, and prefer a short explanation with one or two key takeaways. "
-                    "For text answers, you can be more structured and detailed."
+                    "For text answers, you can be more structured and detailed. "
+                    f"{role_guidance}"
                 )
             ),
             HumanMessage(
@@ -139,28 +162,52 @@ def reason_and_draft(state: AcademicGraphState) -> AcademicGraphState:
                     }
                 )
             ),
-        ]
+        ],
+        config={
+            "run_name": "academic_answer_llm",
+            "tags": [
+                "academic-copilot",
+                "answer-drafting",
+                f"goal:{question.goal}",
+                f"modality:{question.modality}",
+            ],
+            "metadata": {
+                "request_id": state.get("request_id"),
+                "goal": question.goal,
+                "user_role": question.user_role,
+                "input_modality": question.modality,
+                "query_language": evidence.query_language,
+                "citation_count": len(evidence.citations),
+                "highlight_count": len(evidence.highlights),
+                "voice_response": is_voice_query,
+                "deployment_name": settings.academic_model,
+            },
+        },
     )
     content = response.content if isinstance(response.content, str) else str(response.content)
     answer = AcademicAnswer(
         answer=content,
-        study_guide=[
+        study_guide=[]
+        if is_student
+        else [
             "Summarize the core claim in one paragraph.",
             "List the method assumptions.",
             "Explain one weakness and one extension.",
         ],
-        citations=evidence.citations,
-        critique=critique,
+        citations=[] if is_student else evidence.citations,
+        critique=None if is_student else critique,
     )
     return {"answer": answer, "trace": ["answer:drafted"]}
 
 
+@traceable(name="render_speech", run_type="tool")
 def render_speech(state: AcademicGraphState) -> AcademicGraphState:
     answer = state["answer"]
     speech_file = speech_service.synthesize(answer.answer)
     return {"answer": answer.model_copy(update={"speech_file": speech_file}), "trace": ["speech:rendered"]}
 
 
+@traceable(name="evaluate", run_type="chain")
 def evaluate(state: AcademicGraphState) -> AcademicGraphState:
     evaluation_service.log_run(state["question"], state["evidence"], state["answer"])
     return {"trace": ["langsmith:logged"]}

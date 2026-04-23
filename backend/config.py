@@ -1,3 +1,5 @@
+import os
+
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -40,3 +42,17 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+def _configure_runtime_environment() -> None:
+    # LangChain/LangGraph tracing reads these from process environment.
+    if settings.langsmith_api_key:
+        os.environ["LANGSMITH_API_KEY"] = settings.langsmith_api_key
+    os.environ["LANGSMITH_TRACING"] = str(settings.langsmith_tracing).lower()
+    os.environ["LANGSMITH_PROJECT"] = settings.langsmith_project
+
+    # Keep the legacy flag in sync for libraries that still check it.
+    os.environ["LANGCHAIN_TRACING_V2"] = str(settings.langsmith_tracing).lower()
+
+
+_configure_runtime_environment()

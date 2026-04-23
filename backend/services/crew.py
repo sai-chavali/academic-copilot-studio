@@ -1,4 +1,8 @@
+from langsmith import traceable
+
+
 class CrewAIService:
+    @traceable(name="crew.review", run_type="tool")
     def review(self, question: str, evidence: list[str], task_type: str) -> str:
         return (
             "CrewAI review placeholder. "

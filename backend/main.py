@@ -3,8 +3,10 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
+from langsmith import traceable, tracing_context
 
 from backend.config import settings
 from backend.graph.academic_copilot import create_academic_copilot_graph
@@ -24,6 +26,12 @@ from backend.services.speech import SpeechService
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+
+logging.getLogger("academic_copilot.api").info(
+    "LangSmith tracing enabled=%s project=%s",
+    settings.langsmith_tracing,
+    settings.langsmith_project,
 )
 
 
@@ -53,20 +61,22 @@ index_status_service = IndexStatusService()
 rag_index_service = RagIndexService()
 
 
+@traceable(name="sync_and_rebuild_index", run_type="chain")
 def sync_and_rebuild_index() -> None:
     try:
-        index_status_service.write(
-            "indexing",
-            "Upload complete. LlamaIndex is chunking, embedding, and storing your materials now.",
-        )
-        assets = corpus_store.sync()
-        summary = rag_index_service.rebuild(assets)
-        index_status_service.write(
-            "ready",
-            "Your uploaded materials are indexed and ready for querying.",
-            asset_count=summary["asset_count"],
-            chunk_count=summary["chunk_count"],
-        )
+        with tracing_context(enabled=settings.langsmith_tracing):
+            index_status_service.write(
+                "indexing",
+                "Upload complete. LlamaIndex is chunking, embedding, and storing your materials now.",
+            )
+            assets = corpus_store.sync()
+            summary = rag_index_service.rebuild(assets)
+            index_status_service.write(
+                "ready",
+                "Your uploaded materials are indexed and ready for querying.",
+                asset_count=summary["asset_count"],
+                chunk_count=summary["chunk_count"],
+            )
     except Exception as error:
         logging.getLogger("academic_copilot.api").exception("Index rebuild failed")
         index_status_service.write(
@@ -83,6 +93,7 @@ def root() -> dict[str, object]:
         "endpoints": [
             "/health",
             "/academic/assets",
+            "/academic/assets/{asset_id}/download",
             "/academic/upload",
             "/academic/sync",
             "/academic/index-status",
@@ -109,6 +120,20 @@ def list_assets() -> AssetListResponse:
             chunk_count=0,
         )
     return AssetListResponse(assets=assets)
+
+
+@app.get("/academic/assets/{asset_id}/download")
+def download_asset(asset_id: str) -> FileResponse:
+    assets = corpus_store.sync()
+    asset = next((item for item in assets if item.id == asset_id), None)
+    if asset is None:
+        raise HTTPException(status_code=404, detail="Asset not found.")
+
+    file_path = Path(asset.path)
+    if not file_path.exists() or not file_path.is_file():
+        raise HTTPException(status_code=404, detail="Asset file is no longer available.")
+
+    return FileResponse(path=file_path, filename=file_path.name, media_type="application/octet-stream")
 
 
 @app.post("/academic/upload", response_model=UploadResponse)
@@ -149,10 +174,33 @@ def academic_query(request: AcademicRequest) -> AcademicResponse:
     index_status = index_status_service.read()
     if not index_status.get("ready"):
         raise HTTPException(status_code=409, detail=index_status.get("message", "Index is not ready yet."))
-    result = graph.invoke({"question": request.question, "trace": []})
+    request_id = uuid4().hex
+    tags = [
+        "academic-copilot",
+        "api",
+        "query",
+        f"goal:{request.question.goal}",
+        f"modality:{request.question.modality}",
+        f"user_role:{request.question.user_role}",
+    ]
+    metadata = {
+        "request_id": request_id,
+        "goal": request.question.goal,
+        "modality": request.question.modality,
+        "user_role": request.question.user_role,
+        "language": request.question.language,
+        "has_audio": bool(request.question.audio_path),
+        "question_preview": (request.question.text or "")[:200],
+    }
+    with tracing_context(enabled=settings.langsmith_tracing):
+        result = graph.invoke(
+            {"request_id": request_id, "question": request.question, "trace": []},
+            config={"run_name": "academic_query", "tags": tags, "metadata": metadata},
+        )
     response = AcademicResponse(answer=result["answer"], trace=result["trace"])
     history_service.append(
         {
+            "request_id": request_id,
             "input_mode": request.question.modality,
             "question": request.question.text,
             "audio_path": request.question.audio_path,
@@ -170,6 +218,7 @@ def academic_query(request: AcademicRequest) -> AcademicResponse:
 async def speech_socket(websocket: WebSocket) -> None:
     await websocket.accept()
     buffer = bytearray()
+    request_id = uuid4().hex
 
     await websocket.send_json(
         {
@@ -187,7 +236,19 @@ async def speech_socket(websocket: WebSocket) -> None:
                 continue
 
             if message.get("text") == "stop":
-                transcript_result = speech_service.transcribe_bytes_with_metadata(bytes(buffer))
+                with tracing_context(enabled=settings.langsmith_tracing):
+                    transcript_result = speech_service.transcribe_bytes_with_metadata(
+                        bytes(buffer),
+                        langsmith_extra={
+                            "name": "speech_socket_transcription",
+                            "metadata": {
+                                "request_id": request_id,
+                                "bytes_received": len(buffer),
+                                "transport": "websocket",
+                            },
+                            "tags": ["academic-copilot", "speech", "websocket"],
+                        },
+                    )
                 await websocket.send_json(
                     {
                         "type": "complete",
